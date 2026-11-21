@@ -994,7 +994,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
 
     try {
       const appleScript = `
-        tell application "Adobe InDesign 2026"
+        tell application "Adobe InDesign 2027"
           activate
           do script (POSIX file "${tempScript}") language javascript
         end tell
