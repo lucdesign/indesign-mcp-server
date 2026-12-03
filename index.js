@@ -989,30 +989,21 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     // Wrap script to capture return value via temp file
     const resultPath = tempResult.replace(/\\/g, '/');
     
-    // Auto-capture last expression: prepend __result__ = to last non-empty line
-    const lines = script.split('\n');
-    let lastExprIdx = -1;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const trimmed = lines[i].trim();
-      if (trimmed && !trimmed.startsWith('//') && !trimmed.startsWith('}')) {
-        lastExprIdx = i;
-        break;
-      }
-    }
-    if (lastExprIdx >= 0) {
-      const lastLine = lines[lastExprIdx].trim();
-      // Don't prepend for statements that aren't expressions
-      if (!/^(var |let |const |if |for |while |switch |function |try |\/\/)/.test(lastLine)) {
-        lines[lastExprIdx] = 'var __result__ = ' + lines[lastExprIdx];
-      }
-    }
-    const processedScript = lines.join('\n');
-    
+    // Capture the script's completion value with eval(). Unlike looking only at the
+    // last source line, this also returns values produced inside if/else, try/catch
+    // or loop blocks. The script is embedded as an ASCII-only string literal so the
+    // .jsx file's encoding can't garble non-ASCII characters.
+    const scriptLiteral = JSON.stringify(script).replace(
+      /[\u007f-\uffff]/g,
+      (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+    );
+
     const wrappedScript = `
+      var __result__;
       try {
-        ${processedScript}
+        __result__ = eval(${scriptLiteral});
       } catch (error) {
-        var __result__ = "ERROR: " + error.message + " (Line: " + (error.line || "unknown") + ")";
+        __result__ = "ERROR: " + error.message + " (Line: " + (error.line || "unknown") + ")";
       }
       if (typeof __result__ !== "undefined" && __result__ !== null) {
         var __f__ = new File("${resultPath}");
