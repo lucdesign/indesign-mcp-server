@@ -8,7 +8,7 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -34,9 +34,9 @@ class InDesignMCPServer {
     // Security: Define allowed directories for file operations
     this.allowedDirectories = [
       os.homedir(), // User home directory
-      '/Users/Shared', // Shared directory
-      // Add more as needed via environment variable
-      ...(process.env.INDESIGN_ALLOWED_DIRS ? process.env.INDESIGN_ALLOWED_DIRS.split(':') : [])
+      ...(process.platform === 'win32' ? [] : ['/Users/Shared']), // Shared directory (macOS)
+      // Add more as needed via environment variable (separated by ':' on macOS, ';' on Windows)
+      ...(process.env.INDESIGN_ALLOWED_DIRS ? process.env.INDESIGN_ALLOWED_DIRS.split(path.delimiter).filter(Boolean) : [])
     ];
 
     this.setupToolHandlers();
@@ -52,9 +52,11 @@ class InDesignMCPServer {
     const resolvedPath = path.resolve(filePath);
     
     // Check if path is within allowed directories
+    // Windows paths are case-insensitive
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
     const isAllowed = this.allowedDirectories.some(allowedDir => {
       const resolvedAllowedDir = path.resolve(allowedDir);
-      return resolvedPath.startsWith(resolvedAllowedDir + path.sep) || resolvedPath === resolvedAllowedDir;
+      return norm(resolvedPath).startsWith(norm(resolvedAllowedDir + path.sep)) || norm(resolvedPath) === norm(resolvedAllowedDir);
     });
 
     if (!isAllowed) {
@@ -241,7 +243,8 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
             type: 'object',
             properties: {
               normalizeSpaces: { type: 'boolean', description: 'Convert line breaks to spaces and remove multiple spaces', default: true },
-              frameIndex: { type: 'number', description: 'Optional: specific frame index if nothing selected' },
+              frameIndex: { type: 'number', description: 'Specific frame index (takes priority over the selection)' },
+              fullStory: { type: 'boolean', description: 'Return the whole threaded story instead of just this frame', default: false },
               pageIndex: { type: 'number', description: 'Page index for frameIndex', default: 0 },
               maxLength: { type: 'number', description: 'Maximum text length to return (0 = unlimited)', default: 0 }
             }
@@ -386,13 +389,14 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
               fontFamily: { type: 'string', description: 'Font family name' },
               textColor: { type: 'string', description: 'Text color' },
               alignment: { type: 'string', enum: ['LEFT_ALIGN', 'CENTER_ALIGN', 'RIGHT_ALIGN', 'JUSTIFY'] },
+              paragraphStyle: { type: 'string', description: 'Paragraph style to apply to the whole story' },
             },
             required: ['frameIndex'],
           },
         },
         {
           name: 'find_replace_text',
-          description: 'Find and replace text in the document',
+          description: 'Find (and optionally replace) text. Strings are passed through verbatim, so GREP escapes like \\. \\s \\( and \\r work. Use dryRun to list matches with their page numbers without changing anything. scope "story" limits the change to the story of pageIndex/frameIndex.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -402,8 +406,11 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
               wholeWord: { type: 'boolean', description: 'Whole word only', default: false },
               useGrep: { type: 'boolean', description: 'Use GREP (regular expressions)', default: false },
               scope: { type: 'string', enum: ['document', 'story', 'selection'], default: 'document' },
+              pageIndex: { type: 'number', description: 'Page index of the frame whose story to search (scope story)' },
+              frameIndex: { type: 'number', description: 'Text frame index on that page (scope story)' },
+              dryRun: { type: 'boolean', description: 'Only list matches; do not replace', default: false },
             },
-            required: ['findText', 'replaceText'],
+            required: ['findText'],
           },
         },
 
@@ -733,9 +740,9 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
             type: 'object',
             properties: {
               folderPath: { type: 'string', description: 'Output folder path' },
-              format: { type: 'string', enum: ['PNG', 'JPEG', 'TIFF', 'GIF'], default: 'PNG' },
-              resolution: { type: 'number', description: 'Export resolution in DPI', default: 300 },
-              pageRange: { type: 'string', description: 'Page range', default: 'all' },
+              format: { type: 'string', enum: ['PNG', 'JPEG'], default: 'JPEG' },
+              resolution: { type: 'number', description: 'Export resolution in DPI', default: 150 },
+              pageRange: { type: 'string', description: '"all" or absolute 1-based pages, e.g. "3,5-7"', default: 'all' },
               includeBleed: { type: 'boolean', description: 'Include bleed area', default: false },
               confirmDestructive: { type: 'boolean', description: 'REQUIRED: Confirm folder write access', default: false },
             },
@@ -790,7 +797,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
         },
         {
           name: 'preflight_document',
-          description: 'Run preflight check on the document',
+          description: 'Run preflight on the document and list the issues found (missing links, overset text, etc.)',
           inputSchema: {
             type: 'object',
             properties: {
@@ -812,6 +819,66 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
             properties: {
               pageIndex: { type: 'number', description: 'Page index to zoom to' },
               fitOption: { type: 'string', enum: ['FIT_PAGE', 'FIT_SPREAD', 'ACTUAL_SIZE', 'ZOOM_TO_SELECTION'], default: 'FIT_PAGE' },
+            },
+          },
+        },
+        // =================== LAYOUT & REVIEW (added) ===================
+        {
+          name: 'list_page_items',
+          description: 'List every page item on a page (text frames, images, shapes, groups) with its id, type, layer, lock state and position/size in mm relative to the page top-left. Use the ids with transform_page_item / delete_page_item.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              pageIndex: { type: 'number', description: 'Page index (0-based)', default: 0 },
+              includePasteboard: { type: 'boolean', description: 'Also list items on the pasteboard of this spread', default: false },
+            },
+          },
+        },
+        {
+          name: 'transform_page_item',
+          description: 'Move and/or resize a page item. Target it by itemId (from list_page_items) or by pageIndex + frameIndex for text frames. Coordinates are mm relative to the top-left of pageIndex. moveToPasteboard parks the item just left of the page (keeps it in the document, e.g. hidden TOC headings).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              itemId: { type: 'number', description: 'Page item id (preferred)' },
+              pageIndex: { type: 'number', description: 'Page used as coordinate origin (and for frameIndex)', default: 0 },
+              frameIndex: { type: 'number', description: 'Text frame index on the page (if no itemId)' },
+              x: { type: 'number', description: 'New left edge in mm' },
+              y: { type: 'number', description: 'New top edge in mm' },
+              width: { type: 'number', description: 'New width in mm' },
+              height: { type: 'number', description: 'New height in mm' },
+              dx: { type: 'number', description: 'Relative move right in mm', default: 0 },
+              dy: { type: 'number', description: 'Relative move down in mm', default: 0 },
+              moveToPasteboard: { type: 'boolean', description: 'Move the item onto the pasteboard left of the page', default: false },
+              unlock: { type: 'boolean', description: 'Unlock the item if it is locked', default: false },
+            },
+          },
+        },
+        {
+          name: 'delete_page_item',
+          description: 'Delete a page item by id',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              itemId: { type: 'number', description: 'Page item id from list_page_items' },
+              confirmDestructive: { type: 'boolean', description: 'REQUIRED: Confirm deletion', default: false },
+            },
+            required: ['itemId'],
+          },
+        },
+        {
+          name: 'check_overset',
+          description: 'List every story in the document whose text does not fit its frames (overset), with the page of the last frame.',
+          inputSchema: { type: 'object', properties: {} },
+        },
+        {
+          name: 'render_page',
+          description: 'Render a page to a JPEG and return it as an image, so the layout can be checked visually.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              pageIndex: { type: 'number', description: 'Page index (0-based)', default: 0 },
+              resolution: { type: 'number', description: 'DPI (20-200)', default: 60 },
             },
           },
         },
@@ -909,6 +976,13 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
           case 'zoom_to_page': return await this.zoomToPage(args);
           case 'data_merge': return await this.dataMerge(args);
 
+          // Layout & review (added)
+          case 'list_page_items': return await this.listPageItems(args);
+          case 'transform_page_item': return await this.transformPageItem(args);
+          case 'delete_page_item': return await this.deletePageItem(args);
+          case 'check_overset': return await this.checkOverset();
+          case 'render_page': return await this.renderPage(args);
+
           default:
             throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
         }
@@ -944,6 +1018,37 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     }
   }
 
+  // Windows: drive InDesign through COM (DoScript) via PowerShell.
+  // Paths and ProgID are passed through environment variables, never interpolated
+  // into the command line, so nothing in them can be injected.
+  async executeWindowsScript(scriptPath) {
+    const progId = process.env.INDESIGN_COM_PROGID || 'InDesign.Application';
+    const psCommand = [
+      "$ErrorActionPreference = 'Stop'",
+      '$code = [System.IO.File]::ReadAllText($env:IDMCP_SCRIPT, [System.Text.Encoding]::UTF8)',
+      '$app = New-Object -ComObject $env:IDMCP_PROGID',
+      // 1246973031 = ScriptLanguage.JAVASCRIPT ('jScr')
+      '[void]$app.DoScript($code, 1246973031)',
+    ].join('; ');
+
+    try {
+      const result = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+        {
+          encoding: 'utf8',
+          timeout: 60000,
+          windowsHide: true,
+          env: { ...process.env, IDMCP_SCRIPT: scriptPath, IDMCP_PROGID: progId },
+        }
+      );
+      return result.trim();
+    } catch (error) {
+      const detail = (error.stderr ? String(error.stderr) : '') || error.message;
+      throw new Error(`InDesign COM execution failed (ProgID '${progId}'): ${detail.trim()}`);
+    }
+  }
+
   async executeInDesignScript(script) {
     const tempScript = path.join(__dirname, 'temp_script.jsx');
     const tempResult = path.join(__dirname, 'temp_result.txt');
@@ -956,30 +1061,21 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     // Wrap script to capture return value via temp file
     const resultPath = tempResult.replace(/\\/g, '/');
     
-    // Auto-capture last expression: prepend __result__ = to last non-empty line
-    const lines = script.split('\n');
-    let lastExprIdx = -1;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const trimmed = lines[i].trim();
-      if (trimmed && !trimmed.startsWith('//') && !trimmed.startsWith('}')) {
-        lastExprIdx = i;
-        break;
-      }
-    }
-    if (lastExprIdx >= 0) {
-      const lastLine = lines[lastExprIdx].trim();
-      // Don't prepend for statements that aren't expressions
-      if (!/^(var |let |const |if |for |while |switch |function |try |\/\/)/.test(lastLine)) {
-        lines[lastExprIdx] = 'var __result__ = ' + lines[lastExprIdx];
-      }
-    }
-    const processedScript = lines.join('\n');
-    
+    // Capture the script's completion value with eval(). Unlike looking only at the
+    // last source line, this also returns values produced inside if/else, try/catch
+    // or loop blocks. The script is embedded as an ASCII-only string literal so the
+    // .jsx file's encoding can't garble non-ASCII characters.
+    const scriptLiteral = JSON.stringify(script).replace(
+      /[\u007f-\uffff]/g,
+      (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+    );
+
     const wrappedScript = `
+      var __result__;
       try {
-        ${processedScript}
+        __result__ = eval(${scriptLiteral});
       } catch (error) {
-        var __result__ = "ERROR: " + error.message + " (Line: " + (error.line || "unknown") + ")";
+        __result__ = "ERROR: " + error.message + " (Line: " + (error.line || "unknown") + ")";
       }
       if (typeof __result__ !== "undefined" && __result__ !== null) {
         var __f__ = new File("${resultPath}");
@@ -993,14 +1089,19 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     fs.writeFileSync(tempScript, wrappedScript);
 
     try {
-      const appleScript = `
-        tell application "Adobe InDesign 2026"
-          activate
-          do script (POSIX file "${tempScript}") language javascript
-        end tell
-      `;
-      
-      await this.executeAppleScript(appleScript);
+      if (process.platform === 'win32') {
+        await this.executeWindowsScript(tempScript);
+      } else {
+        const appName = process.env.INDESIGN_APP_NAME || 'Adobe InDesign 2026';
+        const appleScript = `
+          tell application "${appName}"
+            activate
+            do script (POSIX file "${tempScript}") language javascript
+          end tell
+        `;
+
+        await this.executeAppleScript(appleScript);
+      }
       
       // Read result from temp file
       if (fs.existsSync(tempResult)) {
@@ -1421,102 +1522,6 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
 
     const result = await this.executeInDesignScript(script);
     return this.formatResponse(result, "Get Selected Objects");
-  }
-
-  async getTextContent(args) {
-    const { normalizeSpaces = true, frameIndex, pageIndex = 0, maxLength = 0 } = args;
-
-    const script = `
-      if (app.documents.length === 0) {
-        "ERROR: No document open";
-      } else {
-        var doc = app.activeDocument;
-        var textContent = null;
-        var source = "";
-        
-        // Strategy 1: Try to get text from selection
-        if (app.selection.length > 0) {
-          var sel = app.selection[0];
-          
-          if (sel.hasOwnProperty('contents') && sel.contents && sel.contents.length > 0) {
-            // Direct text frame selection with content
-            textContent = sel.contents;
-            source = "Selected text frame";
-          } else if (sel.parentTextFrames && sel.parentTextFrames.length > 0) {
-            // Insertion point or text selection - get parent frame
-            textContent = sel.parentTextFrames[0].contents;
-            source = "Parent text frame of selected insertion point";
-          } else if (sel.constructor.name === "Text") {
-            // Selected text content
-            textContent = sel.contents;
-            source = "Selected text content";
-          } else {
-            source = "Selected object (" + sel.constructor.name + ") has no text content";
-          }
-        }
-        
-        // Strategy 2: Use specific frame index if no selection or selection has no text
-        if (!textContent && typeof ${frameIndex} === "number") {
-          try {
-            var page = doc.pages[${pageIndex}];
-            if (${frameIndex} >= 0 && ${frameIndex} < page.textFrames.length) {
-              textContent = page.textFrames[${frameIndex}].contents;
-              source = "Text frame " + ${frameIndex} + " on page " + (${pageIndex} + 1);
-            } else {
-              source = "ERROR: Frame index " + ${frameIndex} + " invalid. Page " + (${pageIndex} + 1) + " has " + page.textFrames.length + " frames.";
-            }
-          } catch (e) {
-            source = "ERROR: " + e.message;
-          }
-        }
-        
-        // Process text content
-        if (textContent) {
-          var result = "=== TEXT CONTENT ===\\n";
-          result += "Source: " + source + "\\n";
-          result += "Original length: " + textContent.length + " characters\\n\\n";
-          
-          var processedText = textContent;
-          
-          // Normalize spaces if requested
-          ${normalizeSpaces ? `
-            // Convert all types of line breaks to spaces
-            processedText = processedText.replace(/\\r\\n/g, ' ');  // Windows
-            processedText = processedText.replace(/\\r/g, ' ');    // Mac  
-            processedText = processedText.replace(/\\n/g, ' ');    // Unix
-            
-            // Remove multiple spaces
-            while (processedText.indexOf('  ') !== -1) {
-              processedText = processedText.replace(/  /g, ' ');
-            }
-            
-            // Remove leading/trailing spaces (manual trim)
-            while (processedText.charAt(0) === ' ') {
-              processedText = processedText.substring(1);
-            }
-            while (processedText.charAt(processedText.length - 1) === ' ') {
-              processedText = processedText.substring(0, processedText.length - 1);
-            }
-          ` : ''}
-          
-          // Apply length limit if specified
-          ${maxLength > 0 ? `
-            if (processedText.length > ${maxLength}) {
-              processedText = processedText.substring(0, ${maxLength}) + "...";
-              result += "Text truncated to " + ${maxLength} + " characters\\n\\n";
-            }
-          ` : ''}
-          
-          result += "TEXT:\\n" + processedText;
-          result;
-        } else {
-          "ERROR: No text content found. " + source + "\\n\\nTip: Select a text frame, insertion point, or specify frameIndex parameter.";
-        }
-      }
-    `;
-
-    const result = await this.executeInDesignScript(script);
-    return this.formatResponse(result, "Get Text Content");
   }
 
   async listTextFrames(args) {
@@ -2712,102 +2717,6 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     return this.formatResponse(result, "Create Text Frame");
   }
 
-  async editTextFrame(args) {
-    const { frameIndex, pageIndex = 0, content, fontSize, fontFamily, textColor, alignment } = args;
-
-    const script = `
-      if (app.documents.length === 0) {
-        "No document open";
-      } else {
-        var doc = app.activeDocument;
-        try {
-          var page = doc.pages[${pageIndex}];
-          if (${frameIndex} >= page.textFrames.length || ${frameIndex} < 0) {
-            "Invalid text frame index: ${frameIndex}. Page ${pageIndex + 1} has " + page.textFrames.length + " text frames (valid indices: 0-" + (page.textFrames.length - 1) + "). Use list_text_frames() to see available frames.";
-          } else {
-            var textFrame = page.textFrames[${frameIndex}];
-            var story = textFrame.parentStory;
-            
-            ${content !== undefined ? `textFrame.contents = "${content.replace(/"/g, '\\"').replace(/\n/g, '\\n')}";` : ''}
-            ${fontSize !== undefined ? `story.characters.everyItem().pointSize = ${fontSize};` : ''}
-            ${fontFamily !== undefined ? `
-              try {
-                story.characters.everyItem().appliedFont = app.fonts.itemByName("${fontFamily}");
-              } catch (e) {}
-            ` : ''}
-            ${textColor !== undefined ? `
-              try {
-                story.characters.everyItem().fillColor = doc.swatches.itemByName("${textColor}");
-              } catch (e) {}
-            ` : ''}
-            ${alignment !== undefined ? `story.paragraphs.everyItem().justification = Justification.${alignment};` : ''}
-            
-            "Text frame " + ${frameIndex} + " on page " + (${pageIndex} + 1) + " updated successfully";
-          }
-        } catch (e) {
-          "Error editing text frame: " + e.message;
-        }
-      }
-    `;
-
-    const result = await this.executeInDesignScript(script);
-    return this.formatResponse(result, "Edit Text Frame");
-  }
-
-  async findReplaceText(args) {
-    const { findText, replaceText, caseSensitive = false, wholeWord = false, useGrep = false, scope = 'document' } = args;
-
-    const script = `
-      if (app.documents.length === 0) {
-        "No document open";
-      } else {
-        var doc = app.activeDocument;
-        try {
-          // Clear previous search settings
-          app.findTextPreferences = NothingEnum.nothing;
-          app.changeTextPreferences = NothingEnum.nothing;
-          
-          // Set find preferences
-          ${useGrep ? `
-            app.findGrepPreferences.findWhat = "${findText.replace(/"/g, '\\"')}";
-            app.changeGrepPreferences.changeTo = "${replaceText.replace(/"/g, '\\"')}";
-          ` : `
-            app.findTextPreferences.findWhat = "${findText.replace(/"/g, '\\"')}";
-            app.changeTextPreferences.changeTo = "${replaceText.replace(/"/g, '\\"')}";
-            app.findTextPreferences.caseSensitive = ${caseSensitive};
-            app.findTextPreferences.wholeWord = ${wholeWord};
-          `}
-          
-          var foundItems;
-          var changeCount = 0;
-          
-          ${scope === 'document' ? `
-            foundItems = ${useGrep ? 'doc.findGrep()' : 'doc.findText()'};
-            changeCount = ${useGrep ? 'doc.changeGrep()' : 'doc.changeText()'}.length;
-          ` : `
-            // Handle other scopes (story, selection) if needed
-            foundItems = ${useGrep ? 'doc.findGrep()' : 'doc.findText()'};
-            changeCount = ${useGrep ? 'doc.changeGrep()' : 'doc.changeText()'}.length;
-          `}
-          
-          // Clear preferences
-          app.findTextPreferences = NothingEnum.nothing;
-          app.changeTextPreferences = NothingEnum.nothing;
-          app.findGrepPreferences = NothingEnum.nothing;
-          app.changeGrepPreferences = NothingEnum.nothing;
-          
-          "Found and replaced " + changeCount + " instances of '" + "${findText}" + "' with '" + "${replaceText}" + "'";
-        } catch (e) {
-          "Error in find/replace: " + e.message;
-        }
-      }
-    `;
-
-    const result = await this.executeInDesignScript(script);
-    return this.formatResponse(result, "Find/Replace Text");
-  }
-
-  // =================== GRAPHICS MANAGEMENT ===================
   async placeImage(args) {
     const { imagePath, x = 10, y = 10, width, height, pageIndex = 0, fitOption = 'PROPORTIONALLY', createFrame = true } = args;
 
@@ -3623,82 +3532,6 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     return this.formatResponse(result, "Export PDF");
   }
 
-  async exportImages(args) {
-    const { folderPath, format = 'PNG', resolution = 300, pageRange = 'all', includeBleed = false } = args;
-
-    // Security: Require confirmation for folder write
-    this.validateDestructiveOperation(args, 'EXPORT IMAGES', folderPath);
-
-    // Security: Validate folder path
-    const validatedPath = this.validateFilePath(folderPath);
-
-    const script = `
-      if (app.documents.length === 0) {
-        "No document open";
-      } else {
-        var doc = app.activeDocument;
-        try {
-          var exportFolder = Folder("${validatedPath.replace(/\\/g, '\\\\')}");
-          if (!exportFolder.exists) {
-            exportFolder.create();
-          }
-          
-          var exportFormat;
-          var fileExtension;
-          
-          switch ("${format}") {
-            case "PNG":
-              exportFormat = ExportFormat.PNG_FORMAT;
-              fileExtension = ".png";
-              app.pngExportPreferences.resolution = ${resolution};
-              app.pngExportPreferences.useDocumentBleedWithPDF = ${includeBleed};
-              break;
-            case "JPEG":
-              exportFormat = ExportFormat.JPG;
-              fileExtension = ".jpg";
-              app.jpegExportPreferences.resolution = ${resolution};
-              app.jpegExportPreferences.useDocumentBleedWithPDF = ${includeBleed};
-              break;
-            default:
-              exportFormat = ExportFormat.PNG_FORMAT;
-              fileExtension = ".png";
-          }
-          
-          var pages = [];
-          ${pageRange === 'all' ? `
-            for (var i = 0; i < doc.pages.length; i++) {
-              pages.push(doc.pages[i]);
-            }
-          ` : `
-            // Parse page range (simplified)
-            var pageNumbers = "${pageRange}".split("-");
-            var startPage = parseInt(pageNumbers[0]) - 1;
-            var endPage = pageNumbers.length > 1 ? parseInt(pageNumbers[1]) - 1 : startPage;
-            
-            for (var i = startPage; i <= endPage && i < doc.pages.length; i++) {
-              pages.push(doc.pages[i]);
-            }
-          `}
-          
-          for (var i = 0; i < pages.length; i++) {
-            var page = pages[i];
-            var fileName = doc.name.replace(/\.indd$/i, "") + "_page" + (page.documentOffset + 1) + fileExtension;
-            var exportFile = File(exportFolder + "/" + fileName);
-            
-            page.exportFile(exportFormat, exportFile);
-          }
-          
-          "Exported " + pages.length + " pages as ${format} files to: ${folderPath}";
-        } catch (e) {
-          "Error exporting images: " + e.message;
-        }
-      }
-    `;
-
-    const result = await this.executeInDesignScript(script);
-    return this.formatResponse(result, "Export Images");
-  }
-
   async exportEPUB(args) {
     const { filePath, version = 'EPUB3', includeImages = true, imageFormat = 'PNG' } = args;
 
@@ -3997,40 +3830,6 @@ Usage: INDESIGN_ALLOW_ARBITRARY_CODE=1 node index.js`
   }
 
   // =================== ADDITIONAL UTILITIES ===================
-  async preflightDocument(args) {
-    const { profile, scope = 'document' } = args;
-
-    const script = `
-      if (app.documents.length === 0) {
-        "No document open";
-      } else {
-        var doc = app.activeDocument;
-        try {
-          var preflightProfile;
-          
-          ${profile ? `
-            preflightProfile = app.preflightProfiles.itemByName("${profile}");
-            if (!preflightProfile.isValid) {
-              preflightProfile = app.preflightProfiles[0];
-            }
-          ` : `
-            preflightProfile = app.preflightProfiles[0];
-          `}
-          
-          var preflightResults = doc.preflightProcesses.add(preflightProfile);
-          var errorCount = preflightResults.preflightResultsData.length;
-          
-          "Preflight check completed. Found " + errorCount + " issues.";
-        } catch (e) {
-          "Error running preflight: " + e.message;
-        }
-      }
-    `;
-
-    const result = await this.executeInDesignScript(script);
-    return this.formatResponse(result, "Preflight Document");
-  }
-
   async zoomToPage(args) {
     const { pageIndex, fitOption = 'FIT_PAGE' } = args;
 
@@ -4121,6 +3920,383 @@ Usage: INDESIGN_ALLOW_ARBITRARY_CODE=1 node index.js`
     const result = await this.executeInDesignScript(script);
     return this.formatResponse(result, "Data Merge");
   }
+
+  // =================== HELPERS (added) ===================
+  // Embed any JS value safely as an ExtendScript literal (handles quotes, backslashes, newlines).
+  jsLit(value) {
+    return JSON.stringify(value === undefined ? null : value);
+  }
+
+  // ExtendScript snippet: switch to mm + spread origin; must be paired with mmRestore().
+  mmSetup() {
+    return `
+      var __vp = doc.viewPreferences;
+      var __oldH = __vp.horizontalMeasurementUnits, __oldV = __vp.verticalMeasurementUnits;
+      var __oldRuler = __vp.rulerOrigin, __oldZero = doc.zeroPoint;
+      __vp.horizontalMeasurementUnits = MeasurementUnits.MILLIMETERS;
+      __vp.verticalMeasurementUnits = MeasurementUnits.MILLIMETERS;
+      __vp.rulerOrigin = RulerOrigin.SPREAD_ORIGIN;
+      doc.zeroPoint = [0, 0];
+    `;
+  }
+
+  mmRestore() {
+    return `
+      try { doc.zeroPoint = __oldZero; __vp.rulerOrigin = __oldRuler;
+            __vp.horizontalMeasurementUnits = __oldH; __vp.verticalMeasurementUnits = __oldV; } catch (__re) {}
+    `;
+  }
+
+  // Parse "all" or "3,5-7" (1-based absolute page numbers) into 0-based indices (resolved in ExtendScript).
+  pageRangeScript(pageRange) {
+    return `
+      var __range = ${this.jsLit(String(pageRange || 'all'))};
+      var __idx = [];
+      if (__range === 'all') { for (var __i = 0; __i < doc.pages.length; __i++) __idx.push(__i); }
+      else {
+        var __parts = __range.split(',');
+        for (var __p = 0; __p < __parts.length; __p++) {
+          var __bits = __parts[__p].split('-');
+          var __a = parseInt(__bits[0], 10), __b = __bits.length > 1 ? parseInt(__bits[1], 10) : __a;
+          for (var __n = __a; __n <= __b; __n++) if (__n >= 1 && __n <= doc.pages.length) __idx.push(__n - 1);
+        }
+      }
+    `;
+  }
+
+  // =================== TEXT (fixed) ===================
+  async findReplaceText(args) {
+    const { findText, replaceText = '', caseSensitive = false, wholeWord = false, useGrep = false,
+            scope = 'document', pageIndex, frameIndex, dryRun = false } = args;
+    if (!findText) throw new Error('findText is required');
+    const P = useGrep ? 'Grep' : 'Text';
+
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument;
+        var out;
+        try {
+          app.findTextPreferences = NothingEnum.nothing; app.changeTextPreferences = NothingEnum.nothing;
+          app.findGrepPreferences = NothingEnum.nothing; app.changeGrepPreferences = NothingEnum.nothing;
+          ${useGrep ? '' : `app.findChangeTextOptions.caseSensitive = ${!!caseSensitive}; app.findChangeTextOptions.wholeWord = ${!!wholeWord};`}
+          app.findChange${P}Options.includeHiddenLayers = false;
+          app.findChange${P}Options.includeLockedLayersForFind = true;
+          app.findChange${P}Options.includeLockedStoriesForFind = true;
+          app.findChange${P}Options.includeMasterPages = false;
+          app.find${P}Preferences.findWhat = ${this.jsLit(findText)};
+          app.change${P}Preferences.changeTo = ${this.jsLit(replaceText)};
+
+          var target = doc;
+          var scopeName = ${this.jsLit(scope)};
+          if (scopeName === 'story') {
+            if (${this.jsLit(frameIndex)} === null) throw new Error("scope 'story' needs pageIndex + frameIndex");
+            target = doc.pages[${Number(pageIndex) || 0}].textFrames[${Number(frameIndex) || 0}].parentStory;
+          } else if (scopeName === 'selection') {
+            if (app.selection.length === 0) throw new Error('Nothing selected');
+            target = app.selection[0];
+          }
+
+          var found = target.find${P}();
+          var lines = [];
+          for (var i = 0; i < found.length && i < 40; i++) {
+            var f = found[i], pg = '?';
+            try { pg = f.parentTextFrames[0].parentPage ? f.parentTextFrames[0].parentPage.name : 'pasteboard'; } catch (e1) { pg = 'overset'; }
+            var ctx = '';
+            try { ctx = f.paragraphs[0].contents.substring(0, 90).replace(/[\\r\\n]/g, ' '); } catch (e2) {}
+            lines.push('  page ' + pg + ': "' + f.contents + '"  |  ' + ctx);
+          }
+          if (${!!dryRun}) {
+            out = 'Found ' + found.length + ' match(es) (dry run, nothing changed)' + (lines.length ? ':\\n' + lines.join('\\n') : '');
+          } else {
+            var changed = target.change${P}();
+            out = 'Replaced ' + changed.length + ' match(es)' + (lines.length ? ':\\n' + lines.join('\\n') : '');
+          }
+        } catch (e) {
+          out = 'Error in find/replace: ' + e.message;
+        }
+        app.findTextPreferences = NothingEnum.nothing; app.changeTextPreferences = NothingEnum.nothing;
+        app.findGrepPreferences = NothingEnum.nothing; app.changeGrepPreferences = NothingEnum.nothing;
+        out;
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Find/Replace Text');
+  }
+
+  async getTextContent(args) {
+    const { normalizeSpaces = true, frameIndex, pageIndex = 0, maxLength = 0, fullStory = false } = args;
+    const script = `
+      if (app.documents.length === 0) { "ERROR: No document open"; } else {
+        var doc = app.activeDocument, tf = null, source = '';
+        var fi = ${this.jsLit(frameIndex)};
+        if (fi !== null) {
+          var page = doc.pages[${Number(pageIndex) || 0}];
+          if (fi >= 0 && fi < page.textFrames.length) { tf = page.textFrames[fi]; source = 'Text frame ' + fi + ' on page ' + page.name; }
+          else { source = 'Frame index ' + fi + ' invalid; page has ' + page.textFrames.length + ' frames'; }
+        } else if (app.selection.length > 0) {
+          var sel = app.selection[0];
+          if (sel.constructor.name === 'TextFrame') { tf = sel; source = 'Selected text frame'; }
+          else if (sel.parentTextFrames && sel.parentTextFrames.length) { tf = sel.parentTextFrames[0]; source = 'Frame of selected text'; }
+        }
+        if (!tf) { "ERROR: No text frame found. " + source; } else {
+          var story = tf.parentStory;
+          var txt = ${fullStory ? 'story.contents' : 'tf.contents'};
+          ${normalizeSpaces ? "txt = txt.replace(/[\\r\\n]+/g, ' ').replace(/ {2,}/g, ' ');" : ''}
+          ${maxLength > 0 ? `if (txt.length > ${Number(maxLength)}) txt = txt.substring(0, ${Number(maxLength)}) + '...';` : ''}
+          '=== TEXT CONTENT ===\\nSource: ' + source + ' (id ' + tf.id + ')' +
+          '\\nStory overset: ' + (story.overflows ? 'YES' : 'no') + ' | Frame overflows: ' + (tf.overflows ? 'YES' : 'no') +
+          '\\nThreaded frames in story: ' + story.textContainers.length +
+          '\\n\\nTEXT:\\n' + txt;
+        }
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Get Text Content');
+  }
+
+  async editTextFrame(args) {
+    const { frameIndex, pageIndex = 0, content, fontSize, fontFamily, textColor, alignment, paragraphStyle } = args;
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out;
+        try {
+          var page = doc.pages[${Number(pageIndex) || 0}];
+          var fi = ${Number(frameIndex)};
+          if (fi < 0 || fi >= page.textFrames.length) throw new Error('Invalid frame index ' + fi + '; page has ' + page.textFrames.length + ' frames');
+          var tf = page.textFrames[fi], story = tf.parentStory;
+          ${content !== undefined ? `tf.contents = ${this.jsLit(content).replace(/\\n/g, '\\r')};` : ''}
+          ${paragraphStyle !== undefined ? `story.paragraphs.everyItem().appliedParagraphStyle = doc.paragraphStyles.itemByName(${this.jsLit(paragraphStyle)});` : ''}
+          ${fontSize !== undefined ? `story.characters.everyItem().pointSize = ${Number(fontSize)};` : ''}
+          ${fontFamily !== undefined ? `story.characters.everyItem().appliedFont = app.fonts.itemByName(${this.jsLit(fontFamily)});` : ''}
+          ${textColor !== undefined ? `story.characters.everyItem().fillColor = doc.swatches.itemByName(${this.jsLit(textColor)});` : ''}
+          ${alignment !== undefined ? `story.paragraphs.everyItem().justification = Justification[${this.jsLit(alignment)}];` : ''}
+          out = 'Text frame ' + fi + ' (id ' + tf.id + ') on page ' + page.name + ' updated' + (tf.overflows ? ' - WARNING: text is overset' : '');
+        } catch (e) { out = 'Error editing text frame: ' + e.message; }
+        out;
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Edit Text Frame');
+  }
+
+  // =================== LAYOUT (added) ===================
+  async listPageItems(args) {
+    const { pageIndex = 0, includePasteboard = false } = args;
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out = [];
+        ${this.mmSetup()}
+        try {
+          var page = doc.pages[${Number(pageIndex) || 0}];
+          var pb = page.bounds;
+          var items = [];
+          for (var i = 0; i < page.pageItems.length; i++) items.push(page.pageItems[i]);
+          if (${!!includePasteboard}) {
+            var sp = page.parent.pageItems;
+            for (var j = 0; j < sp.length; j++) { try { if (!sp[j].parentPage) items.push(sp[j]); } catch (e0) {} }
+          }
+          out.push('Page ' + page.name + ' (index ${Number(pageIndex) || 0}), ' + items.length + ' items. Coordinates in mm, relative to page top-left:');
+          for (var k = 0; k < items.length; k++) {
+            var it = items[k]; try { it = it.getElements()[0]; } catch (eg) {} var gb = it.geometricBounds;
+            var line = '[id ' + it.id + '] ' + it.constructor.name +
+              ' x=' + (gb[1]-pb[1]).toFixed(1) + ' y=' + (gb[0]-pb[0]).toFixed(1) +
+              ' w=' + (gb[3]-gb[1]).toFixed(1) + ' h=' + (gb[2]-gb[0]).toFixed(1);
+            try { line += ' layer=' + it.itemLayer.name; } catch (e1) {}
+            if (it.locked) line += ' LOCKED';
+            if (it.name) line += ' name="' + it.name + '"';
+            if (it.constructor.name === 'TextFrame') {
+              line += (it.overflows ? ' OVERSET' : '') + ' text="' + it.contents.substring(0, 60).replace(/[\\r\\n]+/g, ' / ') + '"';
+            } else {
+              try { if (it.allGraphics.length) line += ' graphic=' + it.allGraphics[0].itemLink.name; } catch (e2) {}
+            }
+            out.push(line);
+          }
+        } catch (e) { out.push('Error: ' + e.message); }
+        ${this.mmRestore()}
+        out.join('\\n');
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'List Page Items');
+  }
+
+  async transformPageItem(args) {
+    const { itemId, pageIndex = 0, frameIndex, x, y, width, height, dx = 0, dy = 0, moveToPasteboard = false, unlock = false } = args;
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out;
+        ${this.mmSetup()}
+        try {
+          var page = doc.pages[${Number(pageIndex) || 0}];
+          var item = ${itemId !== undefined ? `doc.pageItems.itemByID(${Number(itemId)})` : `page.textFrames[${Number(frameIndex)}]`};
+          if (!item || !item.isValid) throw new Error('Item not found');
+          if (item.locked) { if (${!!unlock}) item.locked = false; else throw new Error('Item is locked (pass unlock: true)'); }
+          var pb = page.bounds, gb = item.geometricBounds;
+          var cx = gb[1]-pb[1], cy = gb[0]-pb[0], cw = gb[3]-gb[1], ch = gb[2]-gb[0];
+          var nw = ${width !== undefined ? Number(width) : 'cw'}, nh = ${height !== undefined ? Number(height) : 'ch'};
+          var nx = ${x !== undefined ? Number(x) : 'cx'} + ${Number(dx)}, ny = ${y !== undefined ? Number(y) : 'cy'} + ${Number(dy)};
+          if (${!!moveToPasteboard}) nx = -(nw + 15);
+          item.geometricBounds = [pb[0]+ny, pb[1]+nx, pb[0]+ny+nh, pb[1]+nx+nw];
+          out = 'Item ' + item.id + ' (' + item.constructor.name + ') now at x=' + nx.toFixed(1) + ' y=' + ny.toFixed(1) +
+                ' w=' + nw.toFixed(1) + ' h=' + nh.toFixed(1) + ' mm (page ' + page.name + ' coordinates)' +
+                ((item.constructor.name === 'TextFrame' && item.overflows) ? ' - WARNING: text is overset' : '');
+        } catch (e) { out = 'Error transforming item: ' + e.message; }
+        ${this.mmRestore()}
+        out;
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Transform Page Item');
+  }
+
+  async deletePageItem(args) {
+    const { itemId } = args;
+    this.validateDestructiveOperation(args, 'DELETE PAGE ITEM', `id ${itemId}`);
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out;
+        try {
+          var it = doc.pageItems.itemByID(${Number(itemId)});
+          if (!it.isValid) throw new Error('Item not found');
+          var d = it.constructor.name; it.remove(); out = 'Deleted ' + d + ' ' + ${Number(itemId)};
+        } catch (e) { out = 'Error deleting item: ' + e.message; }
+        out;
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Delete Page Item');
+  }
+
+  async checkOverset() {
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out = [];
+        for (var i = 0; i < doc.stories.length; i++) {
+          var s = doc.stories[i];
+          if (!s.overflows) continue;
+          var tc = s.textContainers, last = tc[tc.length - 1], pg = 'pasteboard';
+          try { if (last.parentPage) pg = last.parentPage.name; } catch (e) {}
+          out.push('page ' + pg + ' (frame id ' + last.id + '): "' + s.contents.substring(0, 70).replace(/[\\r\\n]+/g, ' / ') + '..."');
+        }
+        out.length ? ('Overset stories: ' + out.length + '\\n' + out.join('\\n')) : 'No overset text in the document.';
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Check Overset');
+  }
+
+  // =================== EXPORT (fixed / added) ===================
+  async exportPagesJpeg(indexScript, folder, resolution, quality) {
+    // Returns ExtendScript that exports each page in __idx to folder as JPEG, one file per page.
+    return `
+      var jp = app.jpegExportPreferences;
+      jp.jpegExportRange = ExportRangeOrAllPages.EXPORT_RANGE;
+      jp.exportResolution = ${Number(resolution)};
+      jp.jpegQuality = JPEGOptionsQuality.${quality};
+      jp.jpegColorSpace = JpegColorSpaceEnum.RGB;
+      jp.antiAlias = true;
+      try { jp.exportingSpread = false; } catch (e0) {}
+      var __files = [];
+      for (var q = 0; q < __idx.length; q++) {
+        var pg = doc.pages[__idx[q]];
+        jp.pageString = '+' + (__idx[q] + 1);
+        var f = new File(${this.jsLit(folder.replace(/\\/g, '/'))} + '/' + __prefix + (__idx[q] + 1) + '.jpg');
+        doc.exportFile(ExportFormat.JPG, f, false);
+        __files.push(f.fsName);
+      }
+    `;
+  }
+
+  async exportImages(args) {
+    const { folderPath, format = 'JPEG', resolution = 150, pageRange = 'all' } = args;
+    this.validateDestructiveOperation(args, 'EXPORT IMAGES', folderPath);
+    const validated = this.validateFilePath(folderPath);
+    fs.mkdirSync(validated, { recursive: true });
+    const isPng = format === 'PNG';
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out;
+        try {
+          ${this.pageRangeScript(pageRange)}
+          var __prefix = doc.name.replace(/\\.indd$/i, '') + '_page';
+          ${isPng ? `
+            var pp = app.pngExportPreferences;
+            pp.pngExportRange = PNGExportRangeEnum.EXPORT_RANGE;
+            pp.exportResolution = ${Number(resolution)};
+            var __files = [];
+            for (var q = 0; q < __idx.length; q++) {
+              pp.pageString = '+' + (__idx[q] + 1);
+              var f = new File(${this.jsLit(validated.replace(/\\/g, '/'))} + '/' + __prefix + (__idx[q] + 1) + '.png');
+              doc.exportFile(ExportFormat.PNG_FORMAT, f, false);
+              __files.push(f.fsName);
+            }` : await this.exportPagesJpeg('', validated, resolution, 'HIGH')}
+          out = 'Exported ' + __files.length + ' page(s):\\n' + __files.join('\\n');
+        } catch (e) { out = 'Error exporting images: ' + e.message; }
+        out;
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Export Images');
+  }
+
+  // Render one page and return it as an image so the assistant can see the layout.
+  async renderPage(args) {
+    const { pageIndex = 0, resolution = 60 } = args;
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'idmcp-render-'));
+    try {
+      const script = `
+        if (app.documents.length === 0) { "ERROR: No document open"; } else {
+          var doc = app.activeDocument, out;
+          try {
+            var __idx = [${Number(pageIndex) || 0}];
+            if (__idx[0] < 0 || __idx[0] >= doc.pages.length) throw new Error('Page index out of range (0-' + (doc.pages.length - 1) + ')');
+            var __prefix = 'page';
+            ${await this.exportPagesJpeg('', folder, Math.min(Math.max(Number(resolution) || 60, 20), 200), 'MEDIUM')}
+            out = 'OK|' + doc.pages[__idx[0]].name;
+          } catch (e) { out = 'ERROR: ' + e.message; }
+          out;
+        }
+      `;
+      const result = await this.executeInDesignScript(script);
+      if (!String(result).startsWith('OK|')) return this.formatResponse(result, 'Render Page');
+      const file = fs.readdirSync(folder).find((n) => n.endsWith('.jpg'));
+      if (!file) return this.formatResponse('Export produced no file', 'Render Page');
+      const data = fs.readFileSync(path.join(folder, file)).toString('base64');
+      return {
+        content: [
+          { type: 'image', data, mimeType: 'image/jpeg' },
+          { type: 'text', text: `Render Page: page ${String(result).slice(3)} (index ${pageIndex}) at ${resolution} dpi` },
+        ],
+      };
+    } finally {
+      try { fs.rmSync(folder, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  async preflightDocument(args) {
+    const { profile } = args;
+    const script = `
+      if (app.documents.length === 0) { "No document open"; } else {
+        var doc = app.activeDocument, out;
+        try {
+          var prof = ${profile ? `app.preflightProfiles.itemByName(${this.jsLit(profile)})` : 'null'};
+          if (!prof || !prof.isValid) prof = app.preflightProfiles[0];
+          var proc = app.preflightProcesses.add(doc, prof);
+          proc.waitForProcess(60);
+          var res = proc.aggregatedResults;
+          var rows = (res && res.length > 2) ? res[2] : [];
+          var lines = [];
+          for (var i = 0; i < rows.length && i < 60; i++) lines.push('  ' + rows[i].join(' | '));
+          out = 'Preflight with profile "' + prof.name + '": ' + rows.length + ' issue(s)' + (lines.length ? '\\n' + lines.join('\\n') : '');
+          proc.remove();
+        } catch (e) { out = 'Error running preflight: ' + e.message; }
+        out;
+      }
+    `;
+    const result = await this.executeInDesignScript(script);
+    return this.formatResponse(result, 'Preflight Document');
+  }
+
 
   async run() {
     const transport = new StdioServerTransport();
