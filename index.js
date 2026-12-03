@@ -8,7 +8,7 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -34,9 +34,9 @@ class InDesignMCPServer {
     // Security: Define allowed directories for file operations
     this.allowedDirectories = [
       os.homedir(), // User home directory
-      '/Users/Shared', // Shared directory
-      // Add more as needed via environment variable
-      ...(process.env.INDESIGN_ALLOWED_DIRS ? process.env.INDESIGN_ALLOWED_DIRS.split(':') : [])
+      ...(process.platform === 'win32' ? [] : ['/Users/Shared']), // Shared directory (macOS)
+      // Add more as needed via environment variable (separated by ':' on macOS, ';' on Windows)
+      ...(process.env.INDESIGN_ALLOWED_DIRS ? process.env.INDESIGN_ALLOWED_DIRS.split(path.delimiter).filter(Boolean) : [])
     ];
 
     this.setupToolHandlers();
@@ -52,9 +52,11 @@ class InDesignMCPServer {
     const resolvedPath = path.resolve(filePath);
     
     // Check if path is within allowed directories
+    // Windows paths are case-insensitive
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
     const isAllowed = this.allowedDirectories.some(allowedDir => {
       const resolvedAllowedDir = path.resolve(allowedDir);
-      return resolvedPath.startsWith(resolvedAllowedDir + path.sep) || resolvedPath === resolvedAllowedDir;
+      return norm(resolvedPath).startsWith(norm(resolvedAllowedDir + path.sep)) || norm(resolvedPath) === norm(resolvedAllowedDir);
     });
 
     if (!isAllowed) {
@@ -944,6 +946,37 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     }
   }
 
+  // Windows: drive InDesign through COM (DoScript) via PowerShell.
+  // Paths and ProgID are passed through environment variables, never interpolated
+  // into the command line, so nothing in them can be injected.
+  async executeWindowsScript(scriptPath) {
+    const progId = process.env.INDESIGN_COM_PROGID || 'InDesign.Application';
+    const psCommand = [
+      "$ErrorActionPreference = 'Stop'",
+      '$code = [System.IO.File]::ReadAllText($env:IDMCP_SCRIPT, [System.Text.Encoding]::UTF8)',
+      '$app = New-Object -ComObject $env:IDMCP_PROGID',
+      // 1246973031 = ScriptLanguage.JAVASCRIPT ('jScr')
+      '[void]$app.DoScript($code, 1246973031)',
+    ].join('; ');
+
+    try {
+      const result = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+        {
+          encoding: 'utf8',
+          timeout: 60000,
+          windowsHide: true,
+          env: { ...process.env, IDMCP_SCRIPT: scriptPath, IDMCP_PROGID: progId },
+        }
+      );
+      return result.trim();
+    } catch (error) {
+      const detail = (error.stderr ? String(error.stderr) : '') || error.message;
+      throw new Error(`InDesign COM execution failed (ProgID '${progId}'): ${detail.trim()}`);
+    }
+  }
+
   async executeInDesignScript(script) {
     const tempScript = path.join(__dirname, 'temp_script.jsx');
     const tempResult = path.join(__dirname, 'temp_result.txt');
@@ -993,14 +1026,19 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     fs.writeFileSync(tempScript, wrappedScript);
 
     try {
-      const appleScript = `
-        tell application "Adobe InDesign 2026"
-          activate
-          do script (POSIX file "${tempScript}") language javascript
-        end tell
-      `;
-      
-      await this.executeAppleScript(appleScript);
+      if (process.platform === 'win32') {
+        await this.executeWindowsScript(tempScript);
+      } else {
+        const appName = process.env.INDESIGN_APP_NAME || 'Adobe InDesign 2026';
+        const appleScript = `
+          tell application "${appName}"
+            activate
+            do script (POSIX file "${tempScript}") language javascript
+          end tell
+        `;
+
+        await this.executeAppleScript(appleScript);
+      }
       
       // Read result from temp file
       if (fs.existsSync(tempResult)) {
