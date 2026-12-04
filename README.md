@@ -42,7 +42,7 @@ A comprehensive **Model Context Protocol (MCP) server** for **Adobe InDesign aut
 
 ## 📋 Prerequisites
 
-- **Adobe InDesign 2025** (or compatible version)
+- **Adobe InDesign** (2024 or newer; the app is addressed by its bundle ID, so no version-specific configuration is needed)
 - **macOS** (required for AppleScript integration)
 - **Node.js 18+**
 - **MCP-compatible client** (like Claude Desktop)
@@ -253,7 +253,7 @@ for (const file of files) {
 ### Common Issues
 
 **"Adobe InDesign not found"**
-- Ensure InDesign 2025 is installed and running
+- Ensure Adobe InDesign is installed and running
 - Check AppleScript permissions in System Preferences
 
 **"Script execution failed"**
